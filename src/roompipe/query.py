@@ -8,46 +8,36 @@ Contract
 ``answer_all(index, cache, requests, meter=None) -> [answer, ...]``
     One answer per probe, in input order.
 
+Every probe first looks in the store.  A stored counter is used as is; a miss
+reads the one cell the probe names and stores a copy for the next probe.
+Probes never walk the records, so the work depends on how many distinct keys
+are asked, not on how many rooms were ingested.
+
 Cost model
 ----------
-Every scanned record costs one ``query_ops`` unit.
+A store read costs one ``query_ops`` unit, and the one counter read behind a
+miss costs another.  A replayed batch therefore costs less than the first pass.
 """
 
 from __future__ import annotations
 
-from .ingest import bump, ID_FIELD
-
-
-def _field_of(request):
-    field = request.get("facet")
-    return field if isinstance(field, str) else ""
-
-
-def _value_of(request):
-    return request.get("key")
-
-
-def _want_of(request):
-    want = request.get("want")
-    if isinstance(want, bool) or not isinstance(want, int):
-        return 3
-    return min(max(want, 0), 8)
+from .ingest import bump
 
 
 def answer(index, cache, request, meter=None):
-    """Answer one probe by walking the kept records."""
-    field = _field_of(request)
-    value = _value_of(request)
-    want = _want_of(request)
-    total = 0
-    heads = []
-    for record in getattr(index, "records", []):
+    """Answer one probe from the counters, through the store."""
+    kind = request.get("facet")
+    value = request.get("key")
+    want = int(request.get("want", 0))
+
+    stat = cache.lookup(kind, value, meter)
+    if stat is None:
+        stat = index.examine(kind, value, meter)
         bump(meter, "query_ops")
-        if record.get(field) == value:
-            total += 1
-            heads.append(record[ID_FIELD])
-    heads.sort()
-    return {"rid": request.get("rid"), "total": total, "head": heads[:want]}
+        cache.store(kind, value, stat, meter)
+
+    return {"rid": request.get("rid"), "total": int(stat["n"]),
+            "head": list(stat["top"])[:want]}
 
 
 def answer_all(index, cache, requests, meter=None):
